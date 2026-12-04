@@ -123,12 +123,15 @@ class FullReport(unittest.TestCase):
         self.assertEqual(r.risky_roas[0]["announced"], 1)
         self.assertEqual(r.as_set["status"], "own_as_missing")
         self.assertEqual(r.as_set["names"], ["AS-EXAMPLE"])
+        # AS64501 is a documentation AS number, so it should never be in a real AS-SET
+        self.assertEqual(r.as_set["sets"][0]["special_asns"], ["AS64501"])
 
     def test_text_report(self):
         text = rc.render(self.report)
         for expected in ("URGENT: 192.0.2.0/24 is RPKI invalid", "Create ROAs for prefixes that have none",
                          "Risky ROA: 2001:db8::/32", "131,071", "Create route objects",
                          "Route object in the wrong registry: 203.0.113.0/24", "AS-SET AS-EXAMPLE",
+                         "AS-SET AS-EXAMPLE includes private or reserved AS numbers",
                          "https://irrexplorer.nlnog.net/asn/AS64500", "https://www.peeringdb.com/net/99999"):
             self.assertIn(expected, text)
         text.encode("ascii")  # plain ASCII, so it prints in any Windows console
@@ -202,6 +205,33 @@ class AsSet(unittest.TestCase):
         def broken(name):
             raise rc.FetchError("timed out")
         self.assertEqual(self.check(sample_pdb("AS-EXAMPLE"), broken)["status"], "unchecked")
+
+    def test_bogon_ranges(self):
+        for asn in (0, 23456, 64496, 64511, 64512, 65534, 65535, 65536, 65551, 65552, 131071,
+                    4200000000, 4294967294, 4294967295):
+            self.assertTrue(rc.is_bogon_asn(asn), asn)
+        for asn in (1, 3333, 37347, 64495, 131072, 4199999999):
+            self.assertFalse(rc.is_bogon_asn(asn), asn)
+
+    def test_private_members_are_flagged(self):
+        members = ["AS64500", "AS65001", "AS4200000001", "AS3333", "AS-CUSTOMERS"]
+        result = self.check(sample_pdb("AS-EXAMPLE"), lambda n: expansion(n, members))
+        self.assertEqual(result["status"], "ok")
+        # the network's own number is never flagged; real AS numbers are left alone
+        self.assertEqual(result["sets"][0]["special_asns"], ["AS65001", "AS4200000001"])
+        report = rc.analyse(ASN, {"directOrigin": [row("198.51.100.0/24", bgp=[ASN], roas=[(ASN, 24)],
+                                                       irr={"AFRINIC": [ASN]})], "overlaps": []},
+                            sample_pdb("AS-EXAMPLE"), lambda n: expansion(n, members))
+        text = " ".join(rc.render(report).split())
+        self.assertIn("AS-SET AS-EXAMPLE includes private or reserved AS numbers", text)
+        self.assertIn("It lists AS65001, AS4200000001.", text)
+        self.assertNotIn("Nothing to fix", text)
+
+    def test_long_lists_are_shortened(self):
+        asns = ["AS%d" % n for n in range(64512, 64531)]
+        self.assertTrue(rc.bogon_text(asns).startswith(
+            "It lists AS64512, AS64513, AS64514, AS64515, AS64516, AS64517, AS64518, AS64519, "
+            "AS64520, AS64521 and 9 more."))
 
     def test_parse_names(self):
         self.assertEqual(rc.parse_as_set_names("RIPE::AS-FOO AS-BAR, as-foo AS-BAZ@RADB AS-QUX"),

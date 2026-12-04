@@ -209,7 +209,7 @@ footer p { margin: 0 0 10px; max-width: 46em; }
    No page access here, so it can be tested on its own. */
 var RC = (function () {
   "use strict";
-  var VERSION = "0.1.1";
+  var VERSION = "0.2.0";
   var IRREXPLORER = "https://irrexplorer.nlnog.net";
   var PEERINGDB = "https://www.peeringdb.com";
   var EXPECTED_IRR = { "AFRINIC": "AFRINIC", "APNIC": "APNIC", "ARIN": "ARIN", "LACNIC": "LACNIC",
@@ -219,6 +219,13 @@ var RC = (function () {
   var AFRINIC_RPKI_GUIDE = "https://afrinic.net/support/rpki";
   var AFRINIC_IRR_GUIDE = "https://afrinic.net/irr-guide";
   var BUSY = [502, 503, 504];
+  // AS numbers that should never be used on the internet: the private, documentation and
+  // reserved ranges in the NLNOG BGP Filter Guide (bgpfilterguide.nlnog.net).
+  var BOGON_ASNS = [[0, 0], [23456, 23456], [64496, 64511], [64512, 65534], [65535, 65535],
+                    [65536, 65551], [65552, 131071], [4200000000, 4294967294], [4294967295, 4294967295]];
+  function isBogonAsn(asn) {
+    return BOGON_ASNS.some(function (r) { return asn >= r[0] && asn <= r[1]; });
+  }
 
   function FetchError(message) { this.name = "FetchError"; this.message = message; }
   FetchError.prototype = Object.create(Error.prototype);
@@ -441,12 +448,25 @@ var RC = (function () {
       var members = new Set();
       expansion.forEach(function (e) { (e.members || []).forEach(function (m) { members.add(String(m).toUpperCase()); }); });
       var where = foundIn.join(", ") || "a registry";
+      // Private or reserved AS numbers anywhere in the set make the filters that
+      // peers and route servers build from it wider than they should be.
+      var bogons = [];
+      members.forEach(function (m) {
+        if (/^AS\d+$/.test(m)) {
+          var n = Number(m.slice(2));
+          if (n !== asn && isBogonAsn(n)) bogons.push(n);
+        }
+      });
+      bogons.sort(function (a, b) { return a - b; });
+      var special = bogons.map(function (n) { return "AS" + n; });
       if (!members.has("AS" + asn)) {
         results.push({ name: name, status: "own_as_missing", found_in: foundIn,
-                       detail: "Found in " + where + ", but AS" + asn + " itself is not a member." });
+                       detail: "Found in " + where + ", but AS" + asn + " itself is not a member.",
+                       special_asns: special });
       } else {
         results.push({ name: name, status: "ok", found_in: foundIn,
-                       detail: "Found in " + where + ", and AS" + asn + " is a member." });
+                       detail: "Found in " + where + ", and AS" + asn + " is a member.",
+                       special_asns: special });
       }
     }
     var worst = "ok";
@@ -583,8 +603,16 @@ var RC = (function () {
       fix.prefix + ", origin " + fix.origin + ", max length /" + fix.max_length + ". If AS" + asn +
       " should not announce it, stop announcing it.";
   }
-  var SUGGEST_TEXT = "Use one ROA per prefix you announce, with max length equal to its own length. Only the " +
-    "organisation that holds the address space can create its ROAs; if your upstream gave you this space, ask them.";
+  var SUGGEST_TEXT = "Use one ROA per prefix you announce, with max length equal to its own length. Without a ROA, " +
+    "a prefix is also exposed at internet exchanges: many route servers then only check that it appears in a list " +
+    "built from AS-SETs, not which network is announcing it, so someone else's announcement of it can get through. " +
+    "Only the organisation that holds the address space can create its ROAs; if your upstream gave you this space, ask them.";
+  function bogonText(asns) {
+    var shown = asns.slice(0, 10).join(", ") + (asns.length > 10 ? " and " + (asns.length - 10) + " more" : "");
+    return "It lists " + shown + ". These numbers are private or reserved and should never be used on the " +
+      "internet. Peers and exchange route servers build filters from your AS-SET, so extra numbers make those " +
+      "filters accept more than they should. Remove them from the AS-SET.";
+  }
   var SUGGEST_WHERE = "For AFRINIC space, create them in " + AFRINIC_ROA_STEPS + ". For other space, use that registry's portal.";
   function riskyText(r) {
     var replace = r.replace_with.map(function (x) { return x.prefix + " (max /" + x.max_length + ")"; }).join(", ");
@@ -640,6 +668,10 @@ var RC = (function () {
       (a.sets || []).forEach(function (s) {
         if (["not_found", "own_as_missing", "unchecked"].indexOf(s.status) !== -1) {
           items.push({ kind: "as_set", title: "AS-SET " + s.name, text: asSetProblemText(s, report.asn) });
+        }
+        if (s.special_asns && s.special_asns.length) {
+          items.push({ kind: "as_set", title: "AS-SET " + s.name + " includes private or reserved AS numbers",
+                       text: bogonText(s.special_asns) });
         }
       });
     }

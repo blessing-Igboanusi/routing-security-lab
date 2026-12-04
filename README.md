@@ -235,7 +235,7 @@ Nobody types filters by hand for every peer. The free tool [bgpq4](https://githu
 
 ## Tools
 
-- **[Route Check](https://blessing-igboanusi.github.io/routing-security-lab/check/)**: a plain-English routing security check for any network, in your browser. Give it an AS number and it tells you which prefixes have no ROA, which ROAs are risky, which route objects are missing, and whether your AS-SET works. It only reads public data. There's also a [command-line version](tools/README.md).
+- **[Route Check](https://blessing-igboanusi.github.io/routing-security-lab/check/)**: a plain-English routing security check for any network, in your browser. Give it an AS number and it tells you which prefixes have no ROA, which ROAs are risky, which route objects are missing, and whether your AS-SET works and is free of private or reserved AS numbers. It only reads public data. There's also a [command-line version](tools/README.md).
 
 ## Coming next
 

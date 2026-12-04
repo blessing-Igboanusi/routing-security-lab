@@ -8,7 +8,8 @@ and PeeringDB, and prints a plain-English report:
   - whether each one is RPKI valid, invalid, or has no ROA
   - whether each one has a route object in the right registry
   - which ROAs to create, and which existing ROAs are risky
-  - whether the network publishes an AS-SET, and whether it works
+  - whether the network publishes an AS-SET, whether it works, and whether
+    it lists private or reserved AS numbers
 
 It only reads public data. It never logs into a router or a portal.
 
@@ -33,7 +34,7 @@ from datetime import datetime, timezone
 from ipaddress import ip_network
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 IRREXPLORER = "https://irrexplorer.nlnog.net"
 PEERINGDB = "https://www.peeringdb.com"
 USER_AGENT = "route-check/%s (+https://github.com/blessing-Igboanusi/routing-security-lab)" % VERSION
@@ -53,6 +54,24 @@ AFRINIC_ROA_STEPS = "MyAFRINIC (my.afrinic.net) > Resources > Resource Certifica
 AFRINIC_IRR_STEPS = "AFRINIC WHOIS (whois.afrinic.net) > Create Object"
 AFRINIC_RPKI_GUIDE = "https://afrinic.net/support/rpki"
 AFRINIC_IRR_GUIDE = "https://afrinic.net/irr-guide"
+
+# AS numbers that should never be used on the internet: the private, documentation
+# and reserved ranges in the NLNOG BGP Filter Guide (bgpfilterguide.nlnog.net).
+BOGON_ASNS = (
+    (0, 0),                      # RFC 7607
+    (23456, 23456),              # RFC 4893, AS_TRANS
+    (64496, 64511),              # RFC 5398, documentation
+    (64512, 65534),              # RFC 6996, private
+    (65535, 65535),              # RFC 7300
+    (65536, 65551),              # RFC 5398, documentation
+    (65552, 131071),             # IANA reserved
+    (4200000000, 4294967294),    # RFC 6996, private
+    (4294967295, 4294967295),    # RFC 7300
+)
+
+
+def is_bogon_asn(asn: int) -> bool:
+    return any(low <= asn <= high for low, high in BOGON_ASNS)
 
 
 # --------------------------------------------------------------------------
@@ -293,13 +312,20 @@ def check_as_set(asn: int, pdb: Optional[dict], expand: Callable[[str], list]) -
             continue
         found_in = sorted({e.get("source", "?") for e in expansion if (e.get("name") or "").upper() == name})
         members = {str(m).upper() for e in expansion for m in (e.get("members") or [])}
+        # Private or reserved AS numbers anywhere in the set make the filters that
+        # peers and route servers build from it wider than they should be.
+        bogons = sorted(int(m[2:]) for m in members
+                        if re.fullmatch(r"AS\d+", m) and int(m[2:]) != asn and is_bogon_asn(int(m[2:])))
+        special = ["AS%d" % b for b in bogons]
         if ("AS%d" % asn) not in members:
             results.append({"name": name, "status": "own_as_missing", "found_in": found_in,
                             "detail": "Found in %s, but AS%d itself is not a member."
-                                      % (", ".join(found_in) or "a registry", asn)})
+                                      % (", ".join(found_in) or "a registry", asn),
+                            "special_asns": special})
         else:
             results.append({"name": name, "status": "ok", "found_in": found_in,
-                            "detail": "Found in %s, and AS%d is a member." % (", ".join(found_in) or "a registry", asn)})
+                            "detail": "Found in %s, and AS%d is a member." % (", ".join(found_in) or "a registry", asn),
+                            "special_asns": special})
 
     worst = "ok"
     for status in ("not_found", "own_as_missing", "unchecked", "asn"):
@@ -415,6 +441,14 @@ def wrap(text: str, indent: int = 2, width: int = 92) -> str:
                          break_on_hyphens=False, break_long_words=False)
 
 
+def bogon_text(asns: List[str]) -> str:
+    shown = ", ".join(asns[:10]) + (" and %d more" % (len(asns) - 10) if len(asns) > 10 else "")
+    return ("It lists %s. These numbers are private or reserved and should never be used on the "
+            "internet. Peers and exchange route servers build filters from your AS-SET, so extra "
+            "numbers make those filters accept more than they should. Remove them from the AS-SET."
+            % shown)
+
+
 def bullet(text: str, width: int = 92) -> str:
     return textwrap.fill(text, width=width, initial_indent="  - ", subsequent_indent="    ",
                          break_on_hyphens=False, break_long_words=False)
@@ -493,8 +527,11 @@ def render(report: Report) -> str:
         n += 1
         lines += item(n, "Create ROAs for prefixes that have none",
                       "Use one ROA per prefix you announce, with max length equal to its own "
-                      "length. Only the organisation that holds the address space can create its "
-                      "ROAs; if your upstream gave you this space, ask them.")
+                      "length. Without a ROA, a prefix is also exposed at internet exchanges: many "
+                      "route servers then only check that it appears in a list built from AS-SETs, "
+                      "not which network is announcing it, so someone else's announcement of it can "
+                      "get through. Only the organisation that holds the address space can create "
+                      "its ROAs; if your upstream gave you this space, ask them.")
         lines.append("     %-26s %-12s %-11s %s" % ("Prefix", "Origin", "Max length", "Address space from"))
         for s in report.suggested_roas:
             lines.append("     %-26s %-12s %-11s %s" % (s["prefix"], s["origin"], "/%d" % s["max_length"], s["registry"]))
@@ -552,6 +589,11 @@ def render(report: Report) -> str:
                                       % report.asn,
                     "unchecked": "",
                 }[s["status"]])
+                lines.append("")
+            if s.get("special_asns"):
+                n += 1
+                lines += item(n, "AS-SET %s includes private or reserved AS numbers" % s["name"],
+                              bogon_text(s["special_asns"]))
                 lines.append("")
 
     if n == 0 and report.prefixes:
