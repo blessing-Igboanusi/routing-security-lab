@@ -10,6 +10,8 @@ Give `route_check.py` an AS number. It reads public data and tells you, in plain
 
 It only reads public data. It never logs into a router or a portal, and it never changes anything.
 
+It can also run on your own server every day and alert you when something in your records changes. See [Watch your own network](#watch-your-own-network).
+
 ## Use it in your browser
 
 You don't need to install anything. Open **[Route Check](https://blessing-igboanusi.github.io/routing-security-lab/check/)**, type an AS number and click **Check network**. It works on phones too, and it gives the same report as the Python version below, which you can copy or download.
@@ -134,8 +136,115 @@ LINKS
   AFRINIC IRR guide:             https://afrinic.net/irr-guide
 ```
 
+## Watch your own network
+
+Route Check can run on your own server every day, compare each check with the last one, and tell you when something in your routing records changes: a new prefix without a ROA, a route object that disappears, a ROA that becomes risky, or a private AS number that appears in your AS-SET. Fixes show up too, so you can see your progress.
+
+It needs nothing extra: the same `route_check.py` file and Python 3.8 or newer.
+
+### Try it
+
+```
+python route_check.py AS3333 --watch watch-data
+```
+
+The first run saves the check in a folder called `watch-data`. Every run after that compares with the last saved check and prints what changed, or "No changes". It checks a network at most once an hour, to go easy on the free data sources. Add `--force` to check anyway.
+
+The folder keeps:
+
+- `AS3333.json`: the latest check
+- `history/`: the first check and every check where something changed, with the date and time in the file name. This is your own before-and-after record.
+
+To see an alert without waiting for a real change, open `watch-data/AS3333.json` in a text editor, change one prefix's `"rpki": "VALID"` to `"rpki": "NOT_FOUND"`, save it, and run the command again with `--force`. Route Check will report that the prefix "now has a valid ROA".
+
+### Get alerts
+
+Set up one or more of these, then run `python route_check.py --test-alert` to check they work.
+
+**Telegram**
+
+1. In Telegram, message @BotFather, send `/newbot` and follow the steps. It gives you a token.
+2. Send any message to your new bot.
+3. Open `https://api.telegram.org/bot<token>/getUpdates` in a browser, with your token in place of `<token>`. The number after `"chat":{"id":` is your chat ID.
+4. Set `ROUTE_CHECK_TELEGRAM_TOKEN` to the token and `ROUTE_CHECK_TELEGRAM_CHAT` to the chat ID.
+
+**A chat webhook** (Slack, Mattermost, Rocket.Chat or Google Chat): create an incoming webhook in the chat app and set `ROUTE_CHECK_WEBHOOK_URL` to its address.
+
+**Email**: set `ROUTE_CHECK_SMTP_HOST` and `ROUTE_CHECK_MAIL_TO` (one address, or several separated by commas). If your mail server needs a login, also set `ROUTE_CHECK_SMTP_USER` and `ROUTE_CHECK_SMTP_PASSWORD`. The port is 587 unless you set `ROUTE_CHECK_SMTP_PORT`; use 465 for servers that need it. Route Check only sends your password over an encrypted connection.
+
+On Windows, set them in the same Command Prompt window before you run the tool, for example `set ROUTE_CHECK_TELEGRAM_CHAT=123456789`. On a Linux server, put them in a file only the service can read, as below.
+
+If an alert can't be sent, Route Check keeps the last saved check, so the next run reports the same changes again.
+
+### Run it every day on a Linux server
+
+1. Create a user for it and copy the tool into place:
+   ```
+   sudo useradd --system --home-dir /var/lib/route-check --create-home route-check
+   sudo mkdir -p /opt/route-check
+   sudo cp route_check.py /opt/route-check/
+   ```
+2. Put your alert settings in `/etc/route-check.env`, one per line, and make the file readable only by root with `sudo chmod 600 /etc/route-check.env`:
+   ```
+   ROUTE_CHECK_TELEGRAM_TOKEN=123456:your-token
+   ROUTE_CHECK_TELEGRAM_CHAT=123456789
+   ```
+3. Create `/etc/systemd/system/route-check.service`, with your own AS number:
+   ```
+   [Unit]
+   Description=Route Check for AS64500
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   Type=oneshot
+   User=route-check
+   EnvironmentFile=/etc/route-check.env
+   ExecStart=/usr/bin/python3 /opt/route-check/route_check.py AS64500 --watch /var/lib/route-check
+   ```
+4. Create `/etc/systemd/system/route-check.timer`:
+   ```
+   [Unit]
+   Description=Run Route Check every day
+
+   [Timer]
+   OnCalendar=daily
+   RandomizedDelaySec=1h
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+5. Start it:
+   ```
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now route-check.timer
+   ```
+   To run a check straight away, use `sudo systemctl start route-check.service`, and read what it printed with `journalctl -u route-check.service`.
+
+`RandomizedDelaySec` spreads the checks out, so networks using the tool don't all ask the free data sources at the same moment.
+
+### Run it every day on Windows
+
+A laptop is fine for trying it. For real monitoring, use a computer that's always on.
+
+1. Create `route-check.bat` in the same folder as `route_check.py`, with your own settings and AS number:
+   ```
+   @echo off
+   set ROUTE_CHECK_TELEGRAM_TOKEN=123456:your-token
+   set ROUTE_CHECK_TELEGRAM_CHAT=123456789
+   cd /d "%~dp0"
+   py route_check.py AS64500 --watch watch-data >> route-check.log 2>&1
+   ```
+2. Open Task Scheduler, choose **Create Basic Task**, pick **Daily**, and choose `route-check.bat` as the program to start.
+
+### Route Check and BGPalerter
+
+Watch mode looks at your records on a schedule: your ROAs, route objects and AS-SET. It isn't real-time. For real-time alerts about hijacks and routes that disappear, use [BGPalerter](https://github.com/nttgin/BGPalerter), NTT's free, open-source monitoring tool. The two work well together: Route Check tells you what to fix, and BGPalerter tells you if something breaks.
+
 ## Things it can't do
 
+- **It isn't real-time.** Watch mode checks on a schedule, at most once an hour. For real-time alerts, use BGPalerter.
 - **It can't tell who holds the address space.** Only the organisation that holds a block can create its ROAs. If your upstream gave you your addresses, they create the ROAs.
 - **It sees BGP the way IRR Explorer does**, from a copy of the global routing table. A brand-new announcement may take a while to show up.
 - **Very large networks can time out.** For a network with thousands of prefixes, IRR Explorer may take longer than it allows, and you'll see a "took too long" message. The tool is built for the small and medium networks this lab is for.

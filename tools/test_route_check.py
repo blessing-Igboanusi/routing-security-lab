@@ -7,8 +7,11 @@ documentation AS numbers, shaped exactly like IRR Explorer's API answers.
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from ipaddress import ip_network
 from unittest import mock
@@ -325,6 +328,268 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("does not see AS64500 announcing any prefixes", out)
         self.assertNotIn("Nothing to fix", out)
+
+    def test_watch_and_json_together_are_refused(self):
+        code, _, err = self.run_main(["AS64500", "--json", "--watch", "somewhere"])
+        self.assertEqual(code, 2)
+        self.assertIn("can't be used together", err)
+
+    def test_missing_asn(self):
+        code, _, err = self.run_main([])
+        self.assertEqual(code, 2)
+        self.assertIn("Give an AS number", err)
+
+
+def snap(irr=None, pdb=None, members=None):
+    """A saved check, as watch mode stores it."""
+    report = rc.analyse(ASN, irr or sample_irr(), pdb or sample_pdb(),
+                        lambda name: expansion(name, members or ["AS%d" % ASN]))
+    return json.loads(rc.to_json(report))
+
+
+class Compare(unittest.TestCase):
+    def test_no_changes(self):
+        self.assertEqual(rc.compare(snap(), snap()), [])
+
+    def test_lost_roa_and_route_object(self):
+        irr = sample_irr()
+        irr["directOrigin"][0] = row("198.51.100.0/24", bgp=[ASN])
+        changes = rc.compare(snap(), snap(irr))
+        self.assertEqual(changes, [
+            ("worse", "198.51.100.0/24 has lost its ROA. It was RPKI valid."),
+            ("worse", "198.51.100.0/24 no longer has a route object in AFRINIC."),
+        ])
+
+    def test_fixes_are_good_news(self):
+        irr = sample_irr()
+        irr["directOrigin"][1] = row("203.0.113.0/24", bgp=[ASN], roas=[(ASN, 24)], irr={"AFRINIC": [ASN]})
+        irr["directOrigin"][2] = row("192.0.2.0/24", bgp=[ASN], roas=[(ASN, 24)], irr={"AFRINIC": [ASN]})
+        changes = rc.compare(snap(), snap(irr))
+        self.assertIn(("better", "203.0.113.0/24 now has a valid ROA."), changes)
+        self.assertIn(("better", "203.0.113.0/24 now has a route object in AFRINIC."), changes)
+        self.assertIn(("better", "192.0.2.0/24 is RPKI valid again."), changes)
+        self.assertIn(("better", "192.0.2.0/24 now has a route object in AFRINIC."), changes)
+        self.assertFalse([c for c in changes if c[0] == "worse"])
+
+    def test_invalid_and_no_longer_invalid(self):
+        irr = sample_irr()
+        irr["directOrigin"][0] = row("198.51.100.0/24", bgp=[ASN], roas=[(UPSTREAM, 24)], irr={"AFRINIC": [ASN]})
+        changes = rc.compare(snap(), snap(irr))
+        self.assertEqual(changes, [("worse", "URGENT: 198.51.100.0/24 is now RPKI invalid. Networks that "
+                                             "validate RPKI will drop it.")])
+        irr = sample_irr()
+        irr["directOrigin"][2] = row("192.0.2.0/24", bgp=[ASN])
+        self.assertIn(("better", "192.0.2.0/24 is no longer RPKI invalid, but it has no ROA."),
+                      rc.compare(snap(), snap(irr)))
+
+    def test_new_and_withdrawn_prefixes_and_a_new_origin(self):
+        irr = sample_irr()
+        irr["directOrigin"][0]["bgpOrigins"] = [ASN, 64511]
+        irr["directOrigin"][3]["bgpOrigins"] = []
+        irr["directOrigin"].append(row("198.18.0.0/24", bgp=[ASN]))
+        changes = rc.compare(snap(), snap(irr))
+        self.assertIn(("worse", "New prefix 198.18.0.0/24 is announced, but it has no ROA and it has no "
+                                "route object."), changes)
+        self.assertIn(("info", "2001:db8::/32 is no longer announced."), changes)
+        self.assertIn(("worse", "198.51.100.0/24 is now also announced by AS64511. If you didn't arrange "
+                                "that, investigate: it could be a hijack or a leak."), changes)
+
+    def test_risky_roa_and_as_set_members(self):
+        irr = sample_irr()
+        irr["directOrigin"][3] = row("2001:db8::/32", bgp=[ASN], roas=[(ASN, 32)], irr={"AFRINIC": [ASN]})
+        changes = rc.compare(snap(), snap(irr, members=["AS%d" % ASN, "AS64512"]))
+        self.assertIn(("better", "ROA 2001:db8::/32, AS64500, max length /48 is no longer risky."), changes)
+        self.assertIn(("worse", "AS-SET AS-EXAMPLE now lists private or reserved AS numbers: AS64512."), changes)
+
+    def test_as_set_unpublished_or_unchecked(self):
+        self.assertIn(("worse", "Your AS-SET is no longer published in PeeringDB."),
+                      rc.compare(snap(), snap(pdb=sample_pdb(as_set=""))))
+        unchecked = snap()
+        unchecked["as_set"] = {"status": "unchecked", "names": [], "detail": "PeeringDB could not be reached."}
+        self.assertEqual(rc.compare(snap(), unchecked), [])
+
+    def test_alert_text(self):
+        irr = sample_irr()
+        irr["directOrigin"][0] = row("198.51.100.0/24", bgp=[ASN])
+        old, new = snap(), snap(irr)
+        subject, text = rc.alert_text(old, new, rc.compare(old, new))
+        self.assertEqual(subject, "Route Check: 2 changes for AS64500 (Example Networks)")
+        self.assertIn("NEEDS ATTENTION\n  - 198.51.100.0/24 has lost its ROA.", text)
+        self.assertNotIn("FIXED OR IMPROVED", text)
+        self.assertIn("Full report: %s?asn=64500" % rc.WEB_CHECK, text)
+
+
+def clean_env():
+    """Start a test with no alert settings, whatever the computer running it has."""
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    for key in [k for k in os.environ if k.startswith("ROUTE_CHECK_")]:
+        del os.environ[key]
+    return patcher
+
+
+class Watch(unittest.TestCase):
+    def setUp(self):
+        self.saved = (rc.fetch_irrexplorer, rc.fetch_peeringdb, rc.fetch_set_expansion, rc.send_webhook)
+        self.irr = sample_irr()
+        rc.fetch_irrexplorer = lambda asn: self.irr
+        rc.fetch_peeringdb = lambda asn: sample_pdb()
+        rc.fetch_set_expansion = lambda name: expansion(name, ["AS%d" % ASN])
+        self.sent = []
+        rc.send_webhook = lambda subject, text: self.sent.append((subject, text))
+        self.env = clean_env()
+        os.environ["ROUTE_CHECK_WEBHOOK_URL"] = "https://hooks.example/test"
+        self.folder = tempfile.mkdtemp()
+
+    def tearDown(self):
+        rc.fetch_irrexplorer, rc.fetch_peeringdb, rc.fetch_set_expansion, rc.send_webhook = self.saved
+        self.env.stop()
+        shutil.rmtree(self.folder)
+
+    def run_watch(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = rc.main(["AS64500", "--watch", self.folder] + list(extra))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_baseline_then_skip_then_no_change_then_alert(self):
+        code, out, _ = self.run_watch()
+        self.assertEqual(code, 0)
+        self.assertIn("First check of AS64500 saved", out)
+        self.assertTrue(os.path.exists(os.path.join(self.folder, "AS64500.json")))
+        self.assertEqual(len(os.listdir(os.path.join(self.folder, "history"))), 1)
+
+        code, out, _ = self.run_watch()
+        self.assertIn("less than an hour ago", out)
+
+        code, out, _ = self.run_watch("--force")
+        self.assertIn("No changes for AS64500", out)
+        self.assertEqual(self.sent, [])
+
+        self.irr["directOrigin"][0] = row("198.51.100.0/24", bgp=[ASN])
+        code, out, _ = self.run_watch("--force")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "Route Check: 2 changes for AS64500 (Example Networks)")
+        self.assertIn("has lost its ROA", out)
+
+        code, out, _ = self.run_watch("--force")
+        self.assertIn("No changes for AS64500", out)
+        self.assertEqual(len(self.sent), 1)
+        # The history keeps the first check and the one with the change, even within the same second
+        self.assertEqual(len(os.listdir(os.path.join(self.folder, "history"))), 2)
+
+    def test_failed_alert_keeps_the_old_check(self):
+        self.run_watch()
+
+        def refused(subject, text):
+            raise rc.AlertError("The webhook refused the alert (HTTP 404). Check its settings.")
+        rc.send_webhook = refused
+        self.irr["directOrigin"][0] = row("198.51.100.0/24", bgp=[ASN])
+        code, _, err = self.run_watch("--force")
+        self.assertEqual(code, 1)
+        self.assertIn("Alert not sent: The webhook refused the alert", err)
+
+        rc.send_webhook = lambda subject, text: self.sent.append((subject, text))
+        code, _, _ = self.run_watch("--force")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_nothing_saved_when_irrexplorer_is_down(self):
+        def down(asn):
+            raise rc.FetchError("Could not reach irrexplorer.nlnog.net")
+        rc.fetch_irrexplorer = down
+        code, _, err = self.run_watch()
+        self.assertEqual(code, 1)
+        self.assertIn("Could not get routing data", err)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "AS64500.json")))
+
+
+class FakeResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return b"{}"
+
+
+class Alerts(unittest.TestCase):
+    def setUp(self):
+        self.env = clean_env()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def run_main(self, args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = rc.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_nothing_set_up(self):
+        code, _, err = self.run_main(["--test-alert"])
+        self.assertEqual(code, 1)
+        self.assertIn("No alerts are set up", err)
+
+    def test_telegram_and_webhook(self):
+        os.environ.update({"ROUTE_CHECK_TELEGRAM_TOKEN": "123:ABC", "ROUTE_CHECK_TELEGRAM_CHAT": "42",
+                           "ROUTE_CHECK_WEBHOOK_URL": "https://hooks.example/secret"})
+        requests = []
+
+        def fake_urlopen(request, timeout=None):
+            requests.append((request.full_url, json.loads(request.data.decode("utf-8"))))
+            return FakeResponse()
+        with mock.patch.object(rc.urllib.request, "urlopen", fake_urlopen):
+            code, out, _ = self.run_main(["--test-alert"])
+        self.assertEqual(code, 0)
+        self.assertIn("Test alert sent by Telegram and webhook.", out)
+        sent = dict(requests)
+        self.assertEqual(sent["https://api.telegram.org/bot123:ABC/sendMessage"]["chat_id"], "42")
+        self.assertIn("test alert", sent["https://hooks.example/secret"]["text"])
+
+    def test_errors_never_show_the_secret_address(self):
+        os.environ["ROUTE_CHECK_WEBHOOK_URL"] = "https://hooks.example/secret-token"
+
+        def refused(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        with mock.patch.object(rc.urllib.request, "urlopen", refused):
+            code, _, err = self.run_main(["--test-alert"])
+        self.assertEqual(code, 1)
+        self.assertIn("The webhook refused the alert (HTTP 404)", err)
+        self.assertNotIn("secret-token", err)
+
+    def smtp_server(self, starttls=True):
+        server = mock.MagicMock()
+        server.__enter__.return_value = server
+        server.has_extn.return_value = starttls
+        return server
+
+    def test_email(self):
+        os.environ.update({"ROUTE_CHECK_SMTP_HOST": "smtp.example", "ROUTE_CHECK_SMTP_USER": "alerts@example.net",
+                           "ROUTE_CHECK_SMTP_PASSWORD": "pw", "ROUTE_CHECK_MAIL_TO": "noc@example.net, me@example.net"})
+        server = self.smtp_server()
+        with mock.patch.object(rc.smtplib, "SMTP", return_value=server) as smtp:
+            code, _, _ = self.run_main(["--test-alert"])
+        self.assertEqual(code, 0)
+        smtp.assert_called_once_with("smtp.example", 587, timeout=30)
+        server.starttls.assert_called_once()
+        server.login.assert_called_once_with("alerts@example.net", "pw")
+        message = server.send_message.call_args[0][0]
+        self.assertEqual(message["To"], "noc@example.net, me@example.net")
+        self.assertEqual(message["Subject"], "Route Check: test alert")
+
+    def test_email_password_never_sent_unencrypted(self):
+        os.environ.update({"ROUTE_CHECK_SMTP_HOST": "smtp.example", "ROUTE_CHECK_SMTP_USER": "alerts@example.net",
+                           "ROUTE_CHECK_SMTP_PASSWORD": "pw", "ROUTE_CHECK_MAIL_TO": "noc@example.net"})
+        server = self.smtp_server(starttls=False)
+        with mock.patch.object(rc.smtplib, "SMTP", return_value=server):
+            code, _, err = self.run_main(["--test-alert"])
+        self.assertEqual(code, 1)
+        self.assertIn("your password was not sent", err)
+        server.login.assert_not_called()
 
 
 if __name__ == "__main__":

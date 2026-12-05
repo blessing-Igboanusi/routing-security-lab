@@ -16,14 +16,25 @@ It only reads public data. It never logs into a router or a portal.
     python route_check.py AS64500
     python route_check.py 64500 --json
 
+Watch mode, for running on your own server every day: it compares each check
+with the last one and sends an alert (Telegram, a chat webhook or email) when
+something in the network's routing records changes.
+
+    python route_check.py AS64500 --watch /var/lib/route-check
+    python route_check.py --test-alert
+
 Needs Python 3.8 or newer and nothing else.
 """
 
 import argparse
 import json
+import os
 import re
+import smtplib
 import socket
+import ssl
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.error
@@ -31,10 +42,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from ipaddress import ip_network
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 IRREXPLORER = "https://irrexplorer.nlnog.net"
 PEERINGDB = "https://www.peeringdb.com"
 USER_AGENT = "route-check/%s (+https://github.com/blessing-Igboanusi/routing-security-lab)" % VERSION
@@ -646,39 +658,395 @@ def to_json(report: Report) -> str:
     return json.dumps(data, indent=2)
 
 
+def run_check(asn: int) -> Report:
+    """Fetch the public data and analyse it. Raises FetchError if IRR Explorer
+    can't be reached; if only PeeringDB is down, the AS-SET check is skipped."""
+    irr = fetch_irrexplorer(asn)
+    try:
+        pdb = fetch_peeringdb(asn)
+    except FetchError as error:
+        print("Note: could not check PeeringDB (%s). The AS-SET check is skipped." % error, file=sys.stderr)
+        pdb = None
+    report = analyse(asn, irr, pdb, fetch_set_expansion)
+    if pdb is None:
+        report.as_set = {"status": "unchecked", "names": [], "detail": "PeeringDB could not be reached."}
+    return report
+
+
+# --------------------------------------------------------------------------
+# Watch mode: compare with the last saved check and alert on changes
+# --------------------------------------------------------------------------
+
+WEB_CHECK = "https://blessing-igboanusi.github.io/routing-security-lab/check/"
+TELEGRAM_API = "https://api.telegram.org"
+MIN_INTERVAL = 3600  # seconds; watch mode checks a network at most once an hour
+
+
+class AlertError(Exception):
+    """An alert could not be delivered."""
+
+
+def prefix_key(text: str):
+    net = ip_network(text, strict=False)
+    return (net.version, net)
+
+
+def join_and(items: List[str]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def has_expected_object(p: dict) -> bool:
+    if p.get("expected_irr"):
+        return p["expected_irr"] in (p.get("route_objects_in") or [])
+    return bool(p.get("route_objects_in"))
+
+
+def compare(old: dict, new: dict) -> List[Tuple[str, str]]:
+    """What changed between two saved checks of the same network, as
+    (kind, text) pairs. kind is "worse", "better" or "info"."""
+    changes = []
+    asn = new.get("asn")
+    old_p = {p["prefix"]: p for p in old.get("prefixes") or []}
+    new_p = {p["prefix"]: p for p in new.get("prefixes") or []}
+
+    for prefix in sorted(set(new_p) - set(old_p), key=prefix_key):
+        p = new_p[prefix]
+        problems = []
+        if p.get("rpki") == "INVALID":
+            problems.append("it is RPKI invalid")
+        elif p.get("rpki") == "NOT_FOUND":
+            problems.append("it has no ROA")
+        if not p.get("route_objects_in"):
+            problems.append("it has no route object")
+        elif not has_expected_object(p):
+            problems.append("its route object is not in %s" % p["expected_irr"])
+        if problems:
+            changes.append(("worse", "New prefix %s is announced, but %s." % (prefix, join_and(problems))))
+        else:
+            changes.append(("info", "New prefix %s is announced. It is RPKI valid and has a route object "
+                                    "in the right registry." % prefix))
+
+    for prefix in sorted(set(old_p) - set(new_p), key=prefix_key):
+        changes.append(("info", "%s is no longer announced." % prefix))
+
+    for prefix in sorted(set(old_p) & set(new_p), key=prefix_key):
+        a, b = old_p[prefix], new_p[prefix]
+        before, after = a.get("rpki"), b.get("rpki")
+        if before != after:
+            if after == "INVALID":
+                changes.append(("worse", "URGENT: %s is now RPKI invalid. Networks that validate RPKI "
+                                         "will drop it." % prefix))
+            elif before == "INVALID" and after == "VALID":
+                changes.append(("better", "%s is RPKI valid again." % prefix))
+            elif before == "INVALID":
+                changes.append(("better", "%s is no longer RPKI invalid, but it has no ROA." % prefix))
+            elif after == "NOT_FOUND":
+                changes.append(("worse", "%s has lost its ROA. It was RPKI valid." % prefix))
+            elif after == "VALID":
+                changes.append(("better", "%s now has a valid ROA." % prefix))
+        where = b.get("expected_irr") or a.get("expected_irr") or "a routing registry"
+        if has_expected_object(a) and not has_expected_object(b):
+            changes.append(("worse", "%s no longer has a route object in %s." % (prefix, where)))
+        elif has_expected_object(b) and not has_expected_object(a):
+            changes.append(("better", "%s now has a route object in %s." % (prefix, where)))
+        added = sorted(set(b.get("other_origins") or []) - set(a.get("other_origins") or []))
+        gone = sorted(set(a.get("other_origins") or []) - set(b.get("other_origins") or []))
+        if added:
+            changes.append(("worse", "%s is now also announced by %s. If you didn't arrange that, "
+                                     "investigate: it could be a hijack or a leak."
+                            % (prefix, join_and(["AS%d" % o for o in added]))))
+        if gone:
+            changes.append(("info", "%s is no longer announced by %s."
+                            % (prefix, join_and(["AS%d" % o for o in gone]))))
+
+    old_risky = {r["roa"]: r for r in old.get("risky_roas") or []}
+    new_risky = {r["roa"]: r for r in new.get("risky_roas") or []}
+    for roa in sorted(set(new_risky) - set(old_risky)):
+        r = new_risky[roa]
+        changes.append(("worse", "New risky ROA: %s allows %s prefixes, and you announce %d of them."
+                        % (roa, "{:,}".format(r["allows"]), r["announced"])))
+    for roa in sorted(set(old_risky) - set(new_risky)):
+        changes.append(("better", "ROA %s is no longer risky." % roa))
+
+    old_unused = {r["roa"] for r in old.get("unused_roas") or []}
+    for r in new.get("unused_roas") or []:
+        if r["roa"] not in old_unused:
+            changes.append(("info", "ROA %s now covers nothing you announce." % r["roa"]))
+
+    changes += compare_as_set(asn, old.get("as_set") or {}, new.get("as_set") or {})
+    return changes
+
+
+def compare_as_set(asn, old: dict, new: dict) -> List[Tuple[str, str]]:
+    if "unchecked" in (old.get("status"), new.get("status")):
+        return []  # PeeringDB was down for one of the checks, so there is nothing fair to compare
+    changes = []
+    unpublished = ("missing", "no_peeringdb")
+    if new.get("status") in unpublished and old.get("status") not in unpublished:
+        changes.append(("worse", "Your AS-SET is no longer published in PeeringDB."))
+        return changes
+    if old.get("status") in unpublished and new.get("status") not in unpublished:
+        changes.append(("better", "PeeringDB now lists your AS-SET: %s." % join_and(new.get("names") or [])))
+    elif (old.get("names") or []) != (new.get("names") or []):
+        changes.append(("info", "PeeringDB now lists %s as your AS-SET (it was %s)."
+                        % (join_and(new.get("names") or []), join_and(old.get("names") or []))))
+
+    old_sets = {s["name"]: s for s in old.get("sets") or []}
+    for s in new.get("sets") or []:
+        before = old_sets.get(s["name"])
+        if before is None or s.get("status") == "unchecked" or before.get("status") == "unchecked":
+            continue
+        if s["status"] != before["status"]:
+            if s["status"] == "not_found":
+                changes.append(("worse", "AS-SET %s can no longer be found in any routing registry." % s["name"]))
+            elif s["status"] == "own_as_missing":
+                changes.append(("worse", "AS%s is no longer a member of AS-SET %s." % (asn, s["name"])))
+            elif s["status"] == "ok":
+                changes.append(("better", "AS-SET %s now works: it exists and AS%s is a member." % (s["name"], asn)))
+        added = sorted(set(s.get("special_asns") or []) - set(before.get("special_asns") or []))
+        gone = sorted(set(before.get("special_asns") or []) - set(s.get("special_asns") or []))
+        if added:
+            changes.append(("worse", "AS-SET %s now lists private or reserved AS numbers: %s."
+                            % (s["name"], join_and(added))))
+        if gone:
+            changes.append(("better", "AS-SET %s no longer lists %s." % (s["name"], join_and(gone))))
+    return changes
+
+
+def alert_text(old: dict, new: dict, changes: List[Tuple[str, str]]) -> Tuple[str, str]:
+    """The alert's subject line and body."""
+    name = " (%s)" % new["name"] if new.get("name") else ""
+    subject = "Route Check: %d change%s for AS%d%s" % (len(changes), "" if len(changes) == 1 else "s",
+                                                       new["asn"], name)
+    lines = [subject,
+             "Checked %s, compared with the check on %s." % (new.get("checked_at"), old.get("checked_at")), ""]
+    for kind, heading in (("worse", "NEEDS ATTENTION"), ("better", "FIXED OR IMPROVED"),
+                          ("info", "FOR INFORMATION")):
+        found = [text for k, text in changes if k == kind]
+        if found:
+            lines.append(heading)
+            lines += [bullet(text) for text in found]
+            lines.append("")
+    lines.append("Full report: %s?asn=%d" % (WEB_CHECK, new["asn"]))
+    return subject, "\n".join(lines) + "\n"
+
+
+def alert_channels() -> List[str]:
+    env = os.environ
+    channels = []
+    if env.get("ROUTE_CHECK_TELEGRAM_TOKEN") and env.get("ROUTE_CHECK_TELEGRAM_CHAT"):
+        channels.append("Telegram")
+    if env.get("ROUTE_CHECK_WEBHOOK_URL"):
+        channels.append("webhook")
+    if env.get("ROUTE_CHECK_SMTP_HOST") and env.get("ROUTE_CHECK_MAIL_TO"):
+        channels.append("email")
+    return channels
+
+
+def post_json(url: str, payload: dict, what: str) -> None:
+    # Error messages name the service only, never the address, which can hold a secret.
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response.read()
+    except urllib.error.HTTPError as error:
+        raise AlertError("%s refused the alert (HTTP %s). Check its settings." % (what, error.code))
+    except urllib.error.URLError as error:
+        raise AlertError("Could not reach %s (%s)." % (what, error.reason))
+    except (socket.timeout, TimeoutError):
+        raise AlertError("%s took too long to answer." % what)
+
+
+def send_telegram(subject: str, text: str) -> None:
+    if len(text) > 4000:  # Telegram's limit is 4,096 characters per message
+        text = text[:3980] + "\n[shortened]"
+    post_json("%s/bot%s/sendMessage" % (TELEGRAM_API, os.environ["ROUTE_CHECK_TELEGRAM_TOKEN"]),
+              {"chat_id": os.environ["ROUTE_CHECK_TELEGRAM_CHAT"], "text": text,
+               "disable_web_page_preview": True}, "Telegram")
+
+
+def send_webhook(subject: str, text: str) -> None:
+    # {"text": ...} is the format Slack, Mattermost, Rocket.Chat and Google Chat accept.
+    post_json(os.environ["ROUTE_CHECK_WEBHOOK_URL"], {"text": text}, "The webhook")
+
+
+def send_email(subject: str, text: str) -> None:
+    env = os.environ
+    host = env["ROUTE_CHECK_SMTP_HOST"]
+    port = int(env.get("ROUTE_CHECK_SMTP_PORT") or 587)
+    user = env.get("ROUTE_CHECK_SMTP_USER", "")
+    to = [address.strip() for address in env["ROUTE_CHECK_MAIL_TO"].split(",") if address.strip()]
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = env.get("ROUTE_CHECK_MAIL_FROM") or user or to[0]
+    message["To"] = ", ".join(to)
+    message.set_content(text)
+    context = ssl.create_default_context()
+    try:
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+        else:
+            server = smtplib.SMTP(host, port, timeout=30)
+        with server:
+            if port != 465:
+                server.ehlo()
+                if server.has_extn("starttls"):
+                    server.starttls(context=context)
+                    server.ehlo()
+                elif user:
+                    raise AlertError("%s doesn't offer an encrypted connection, so your password was "
+                                     "not sent." % host)
+            if user:
+                server.login(user, env.get("ROUTE_CHECK_SMTP_PASSWORD", ""))
+            server.send_message(message)
+    except smtplib.SMTPAuthenticationError:
+        raise AlertError("%s did not accept the email username or password." % host)
+    except (smtplib.SMTPException, OSError) as error:
+        raise AlertError("Could not send the email through %s (%s)." % (host, error.__class__.__name__))
+
+
+def send_alert(subject: str, text: str) -> List[str]:
+    """Send through every channel that is set up. Returns what went wrong, if anything."""
+    senders = {"Telegram": send_telegram, "webhook": send_webhook, "email": send_email}
+    problems = []
+    for channel in alert_channels():
+        try:
+            senders[channel](subject, text)
+        except AlertError as error:
+            problems.append(str(error))
+    return problems
+
+
+def save_json(path: str, data: dict) -> None:
+    # Write to a temporary file first, so an interrupted run never leaves a broken file.
+    folder = os.path.dirname(path) or "."
+    handle, temp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+    with os.fdopen(handle, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(temp, path)
+
+
+def watch(asn: int, folder: str, force: bool = False) -> int:
+    history = os.path.join(folder, "history")
+    os.makedirs(history, exist_ok=True)
+    latest = os.path.join(folder, "AS%d.json" % asn)
+
+    old = None
+    if os.path.exists(latest):
+        try:
+            with open(latest, encoding="utf-8") as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            print("The last saved check (%s) could not be read, so this check starts again from "
+                  "scratch." % latest, file=sys.stderr)
+    if old and not force and time.time() - float(old.get("saved_epoch") or 0) < MIN_INTERVAL:
+        print("AS%d was checked less than an hour ago, so this run is skipped to go easy on the free "
+              "data sources. Add --force to check anyway." % asn)
+        return 0
+
+    report = run_check(asn)
+    new = json.loads(to_json(report))
+    new["saved_epoch"] = int(time.time())
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    snapshot = os.path.join(history, "AS%d-%s.json" % (asn, stamp))
+    count = 2
+    while os.path.exists(snapshot):  # two checks in the same second: keep both
+        snapshot = os.path.join(history, "AS%d-%s-%d.json" % (asn, stamp, count))
+        count += 1
+    c = report.counts()
+    summary = ("%d prefixes announced; RPKI valid / invalid / no ROA: %d / %d / %d; risky ROAs: %d."
+               % (c["announced"], c["rpki_valid"], c["rpki_invalid"], c["rpki_not_found"], c["risky_roas"]))
+
+    if old is None:
+        save_json(latest, new)
+        save_json(snapshot, new)
+        print("First check of AS%d saved in %s. %s" % (asn, folder, summary))
+        print("From now on, each run compares with the last check and reports what changed.")
+        if not alert_channels():
+            print("No alerts are set up yet, so changes will only be printed here. Run with "
+                  "--test-alert after setting them up.")
+        return 0
+
+    changes = compare(old, new)
+    if not changes:
+        save_json(latest, new)
+        print("No changes for AS%d since %s. %s" % (asn, old.get("checked_at"), summary))
+        return 0
+
+    subject, text = alert_text(old, new, changes)
+    print(text)
+    problems = send_alert(subject, text)
+    if problems:
+        for problem in problems:
+            print("Alert not sent: %s" % problem, file=sys.stderr)
+        print("The last saved check was kept, so the next run will report these changes again.",
+              file=sys.stderr)
+        return 1
+    save_json(latest, new)
+    save_json(snapshot, new)
+    return 0
+
+
+def send_test_alert() -> int:
+    channels = alert_channels()
+    if not channels:
+        print("No alerts are set up. Set ROUTE_CHECK_TELEGRAM_TOKEN and ROUTE_CHECK_TELEGRAM_CHAT, or "
+              "ROUTE_CHECK_WEBHOOK_URL, or ROUTE_CHECK_SMTP_HOST and ROUTE_CHECK_MAIL_TO, then try again.",
+              file=sys.stderr)
+        return 1
+    problems = send_alert("Route Check: test alert",
+                          "This is a test alert from Route Check. If you can read it, alerts work.\n")
+    for problem in problems:
+        print("Alert not sent: %s" % problem, file=sys.stderr)
+    if problems:
+        return 1
+    print("Test alert sent by %s." % join_and(channels))
+    return 0
+
+
 # --------------------------------------------------------------------------
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Plain-English routing security check for one network, from public data.")
-    parser.add_argument("asn", help="AS number, for example AS64500 or 64500")
+    parser.add_argument("asn", nargs="?", help="AS number, for example AS64500 or 64500")
     parser.add_argument("--json", action="store_true", help="print the results as JSON instead")
+    parser.add_argument("--watch", metavar="FOLDER",
+                        help="compare with the last check saved in FOLDER, save this one, and alert on changes")
+    parser.add_argument("--force", action="store_true",
+                        help="with --watch, check even if the last check was less than an hour ago")
+    parser.add_argument("--test-alert", action="store_true",
+                        help="send a test message through the alerts that are set up, then stop")
     parser.add_argument("--version", action="version", version="route-check %s" % VERSION)
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
 
+    if args.test_alert:
+        return send_test_alert()
+    if not args.asn:
+        print("Give an AS number, for example: python route_check.py AS64500", file=sys.stderr)
+        return 2
     try:
         asn = parse_asn(args.asn)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
+    if args.watch and args.json:
+        print("--json and --watch can't be used together.", file=sys.stderr)
+        return 2
 
     try:
-        irr = fetch_irrexplorer(asn)
+        if args.watch:
+            return watch(asn, args.watch, args.force)
+        report = run_check(asn)
     except FetchError as error:
         print("Could not get routing data: %s" % error, file=sys.stderr)
         return 1
-    try:
-        pdb = fetch_peeringdb(asn)
-    except FetchError as error:
-        print("Note: could not check PeeringDB (%s). The AS-SET check is skipped." % error, file=sys.stderr)
-        pdb = None
-
-    report = analyse(asn, irr, pdb, fetch_set_expansion)
-    if pdb is None:
-        report.as_set = {"status": "unchecked", "names": [], "detail": "PeeringDB could not be reached."}
     print(to_json(report) if args.json else render(report))
     return 0
 

@@ -235,9 +235,13 @@ Nobody types filters by hand for every peer. The free tool [bgpq4](https://githu
 
 ## Tools
 
-- **[Route Check](https://blessing-igboanusi.github.io/routing-security-lab/check/)**: a plain-English routing security check for any network, in your browser. Give it an AS number and it tells you which prefixes have no ROA, which ROAs are risky, which route objects are missing, and whether your AS-SET works and is free of private or reserved AS numbers. It only reads public data. There's also a [command-line version](tools/README.md).
+- **[Route Check](https://blessing-igboanusi.github.io/routing-security-lab/check/)**: a plain-English routing security check for any network, in your browser. Give it an AS number and it tells you which prefixes have no ROA, which ROAs are risky, which route objects are missing, and whether your AS-SET works and is free of private or reserved AS numbers. It only reads public data. There's also a [command-line version](tools/README.md) that you can run on your own server every day. It alerts you by Telegram, a chat webhook or email when something in your records changes.
 
 ## Coming next
 
 - Exercise 2: drop invalid routes with RPKI
 - Exercise 3: check and fix your own network's routing records, using route_check
+
+## Licence
+
+MIT. You're free to use, change and host the lab and the tools, including inside your own network, as long as you keep the copyright notice. See [LICENSE](LICENSE).
